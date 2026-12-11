@@ -1,0 +1,92 @@
+name: Build patched X7 firmware (PD.00/PD.01 swapped)
+
+# 手动触发
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/edgetx/edgetx-dev:2.11
+      volumes:
+        - ${{ github.workspace }}:/src
+    steps:
+      - name: Checkout EdgeTX v2.11.9
+        uses: actions/checkout@v4
+        with:
+          repository: EdgeTX/edgetx
+          ref: v2.11.9
+          path: src
+          submodules: recursive
+
+      - name: Patch PWR pins (swap PD.00 and PD.01 on X7)
+        working-directory: src
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          p = "radio/src/targets/taranis/hal.h"
+          s = open(p, encoding="utf-8").read()
+          old = (
+            "  #define PWR_SWITCH_GPIO               GPIO_PIN(GPIOD, 1)  // PD.01\n"
+            "  #define PWR_ON_GPIO                   GPIO_PIN(GPIOD, 0)  // PD.00\n"
+          )
+          new = (
+            "  #define PWR_SWITCH_GPIO               GPIO_PIN(GPIOD, 0)  // PD.00\n"
+            "  #define PWR_ON_GPIO                   GPIO_PIN(GPIOD, 1)  // PD.01\n"
+          )
+          n = s.count(old)
+          if n != 1:
+              raise SystemExit(f"FAIL: expected exactly 1 patch target, found {n}")
+          open(p, "w", encoding="utf-8").write(s.replace(old, new))
+          print("PATCH OK: PWR_SWITCH_GPIO=PD.00 (key), PWR_ON_GPIO=PD.01 (latch drive)")
+          # print patched block for log verification
+          lines = open(p, encoding="utf-8").read().splitlines()
+          for i, l in enumerate(lines):
+              if "PWR_SWITCH_GPIO" in l and "GPIO_PIN(GPIOD, 0)" in l:
+                  print("  L%d: %s" % (i + 1, lines[i]))
+                  print("  L%d: %s" % (i + 2, lines[i + 1]))
+          PY
+
+      - name: Build X7 firmware
+        working-directory: src
+        env:
+          FLAVOR: x7
+          CMAKE_BUILD_PARALLEL_LEVEL: 4
+        run: ./tools/build-gh.sh
+
+      - name: Rename firmware artifact
+        working-directory: src
+        shell: bash
+        run: |
+          ls -lh x7-*.bin
+          mv x7-*.bin edgetx-x7-PDPIN-FIX.bin
+          sha256sum edgetx-x7-PDPIN-FIX.bin
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: edgetx-x7-PDPIN-FIX
+          path: src/edgetx-x7-PDPIN-FIX.bin
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: x7-pdpin-fix
+          name: EdgeTX X7 - PD.00/PD.01 swapped
+          body: |
+            Patched EdgeTX v2.11.9 X7 firmware.
+
+            Swap PWR_ON / PWR_SWITCH pins in hal.h:
+            - PWR_ON_GPIO      = PD.01 (latch drive)
+            - PWR_SWITCH_GPIO  = PD.00 (power key detect)
+
+            For clone boards whose PCB routed PWRON->PD.00 and PWR_S->PD.01.
+
+            Flash to 0x08000000 via BOOT0 DFU.
+          files: src/edgetx-x7-PDPIN-FIX.bin
