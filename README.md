@@ -1,1 +1,1 @@
-# edgetx-x7-pwrfix
+IyBlZGdldHgteDctcHdyZml4
