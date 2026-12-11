@@ -1,0 +1,1 @@
+# edgetx-x7-pwrfix
