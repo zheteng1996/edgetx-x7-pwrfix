@@ -1,0 +1,124 @@
+name: Build X7 firmware (PD swap + 180deg LCD + slow SPI)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-rot180.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/edgetx/edgetx-dev:2.11
+      volumes:
+        - ${{ github.workspace }}:/src
+    steps:
+      - name: Checkout EdgeTX v2.11.9
+        uses: actions/checkout@v4
+        with:
+          repository: EdgeTX/edgetx
+          ref: v2.11.9
+          path: src
+          submodules: recursive
+
+      - name: Patch X7 hal.h (PD swap + LCD 180deg + SPI slow)
+        working-directory: src
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          p = "radio/src/targets/taranis/hal.h"
+          s = open(p, encoding="utf-8").read()
+
+          # 1) Swap PWR_ON / PWR_SWITCH pins (PD.00 <-> PD.01) for clone board
+          old_pwr = (
+            "  #define PWR_SWITCH_GPIO               GPIO_PIN(GPIOD, 1)  // PD.01\n"
+            "  #define PWR_ON_GPIO                   GPIO_PIN(GPIOD, 0)  // PD.00\n"
+          )
+          new_pwr = (
+            "  #define PWR_SWITCH_GPIO               GPIO_PIN(GPIOD, 0)  // PD.00\n"
+            "  #define PWR_ON_GPIO                   GPIO_PIN(GPIOD, 1)  // PD.01\n"
+          )
+          if s.count(old_pwr) != 1:
+              raise SystemExit(f"FAIL: expected exactly 1 PWR patch target, found {s.count(old_pwr)}")
+          s = s.replace(old_pwr, new_pwr)
+          print("PATCH 1 OK: PWR_SWITCH_GPIO=PD.00, PWR_ON_GPIO=PD.01")
+
+          # 2) Rotate LCD 180 degrees (ST7565 SEG + COM invert), same as TX12
+          old_rot = (
+            "#if defined(RADIO_TX12) || defined(RADIO_TX12MK2) || defined(RADIO_BOXER) || defined(RADIO_ZORRO) || defined(RADIO_POCKET) || defined(RADIO_FAMILY_JUMPER_T12) || defined(RADIO_T8) || defined(RADIO_COMMANDO8) || defined(RADIO_TPRO) || defined(RADIO_TPROV2) || defined(RADIO_TPROS) || defined(RADIO_FAMILY_T20) || defined(RADIO_MT12) || defined(RADIO_T12MAX) || defined(RADIO_V12) || defined(RADIO_BUMBLEBEE)\n"
+            "  #define LCD_VERTICAL_INVERT\n"
+            "#endif\n"
+          )
+          new_rot = old_rot.replace(
+            "defined(RADIO_BUMBLEBEE)\n",
+            "defined(RADIO_BUMBLEBEE) || defined(PCBX7)\n",
+          )
+          if s.count(old_rot) != 1:
+              raise SystemExit(f"FAIL: expected exactly 1 LCD_VERTICAL_INVERT target, found {s.count(old_rot)}")
+          s = s.replace(old_rot, new_rot)
+          print("PATCH 2 OK: LCD_VERTICAL_INVERT enabled for PCBX7 (180deg rotation)")
+
+          # 3) Slow down LCD SPI from APB1/2 (~7.5MHz) to APB1/8 (~1.9MHz) for hand-soldered wires
+          old_spi = (
+            "#if defined(SSD1309_LCD)\n"
+            "  #define LCD_SPI_PRESCALER             SPI_CR1_BR_1\n"
+            "#else\n"
+            "  #define LCD_SPI_PRESCALER             0\n"
+            "#endif\n"
+          )
+          new_spi = (
+            "#if defined(SSD1309_LCD) || defined(PCBX7)\n"
+            "  #define LCD_SPI_PRESCALER             SPI_CR1_BR_1\n"
+            "#else\n"
+            "  #define LCD_SPI_PRESCALER             0\n"
+            "#endif\n"
+          )
+          if s.count(old_spi) != 1:
+              raise SystemExit(f"FAIL: expected exactly 1 SPI prescaler target, found {s.count(old_spi)}")
+          s = s.replace(old_spi, new_spi)
+          print("PATCH 3 OK: PCBX7 LCD_SPI_PRESCALER = SPI_CR1_BR_1 (~1.9MHz)")
+
+          open(p, "w", encoding="utf-8").write(s)
+          PY
+
+      - name: Build X7 firmware
+        working-directory: src
+        env:
+          FLAVOR: x7
+          CMAKE_BUILD_PARALLEL_LEVEL: 4
+        run: ./tools/build-gh.sh
+
+      - name: Rename firmware artifact
+        working-directory: src
+        shell: bash
+        run: |
+          ls -lh x7-*.bin
+          mv x7-*.bin edgetx-x7-PDPIN-ROT180-SPISLOW.bin
+          sha256sum edgetx-x7-PDPIN-ROT180-SPISLOW.bin
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: edgetx-x7-PDPIN-ROT180-SPISLOW
+          path: src/edgetx-x7-PDPIN-ROT180-SPISLOW.bin
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: x7-pdpin-rot180-spislow
+          name: EdgeTX X7 - PD swap + LCD 180deg + slow SPI
+          body: |
+            Patched EdgeTX v2.11.9 X7 firmware for clone board.
+
+            - PWR_SWITCH_GPIO = PD.00, PWR_ON_GPIO = PD.01 (power latch pin swap)
+            - LCD_VERTICAL_INVERT enabled for PCBX7 (ST7565 0xA0 + 0xC8 = 180deg LCD rotation)
+            - LCD_SPI_PRESCALER = SPI_CR1_BR_1 (~1.9MHz instead of ~7.5MHz, for hand-soldered display wires)
+
+            Flash to 0x08000000 via BOOT0 DFU.
+          files: src/edgetx-x7-PDPIN-ROT180-SPISLOW.bin
